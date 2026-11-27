@@ -63,4 +63,4 @@ if [ "$status" = broken ]; then
     export PYTHONPATH="$PWD/compat${PYTHONPATH:+:$PYTHONPATH}"
 fi
 
-exec "$VENV/bin/python" IBNG.py "$@"
+exec "$VENV/bin/python" launch.py "$@"

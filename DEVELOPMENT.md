@@ -19,8 +19,8 @@ redistribute builds or assets without permission.
 ```
 
 First launch creates `.venv` (Python 3.11 via `uv`), installs
-`requirements.txt`, then starts the app. Override the interpreter with
-`PYTHON_BIN=...`.
+`requirements.txt`, then starts `launch.py`, which execs the untouched
+`IBNG.py`. Override the interpreter with `PYTHON_BIN=...`.
 
 Upstream has no entry point of its own beyond `python IBNG.py`; `run.sh` exists
 because of the Tk 9 problem below.
@@ -42,6 +42,7 @@ survive upstream changes, and pushes the merge to `origin`. If upstream edits
 | Path | Purpose |
 |---|---|
 | `run.sh` | venv bootstrap + launcher with tkdnd preflight |
+| `launch.py` | starts `IBNG.py` with a window sized for the pointer's monitor |
 | `update.sh` | upstream sync (merge + push) |
 | `requirements.txt` | pinned deps (upstream ships none) |
 | `tools/check_tkdnd.py` | probe whether the real tkdnd loads |
@@ -50,6 +51,26 @@ survive upstream changes, and pushes the merge to `origin`. If upstream edits
 
 The single `README.md` note pointing here is the only upstream file touched;
 keep it that way so merges stay trivial.
+
+## Multi-monitor / XWayland sizing (blank window)
+
+Symptom: the window opens with normal decorations but looks empty/off-white.
+Cause: `IBNG.py` sizes its window from `winfo_screenwidth()/screenheight()` —
+the whole X screen — and centres it there. Under XWayland that screen is the
+union of every monitor, so this three-monitor desk reports 6560x2560 and the app
+opens 4373x1706 with the splash content drawn near the middle of *that* window,
+which is on a different monitor (or beyond the edge of all of them). Widgets are
+created and mapped; you just never see them.
+
+`launch.py` fixes it without touching `IBNG.py`: it replaces
+`tkinter.Wm.geometry`/`wm_geometry` (tkinter aliases the two, so both must be
+patched) and rewrites the requested geometry to that monitor's size/1.5,
+centred on the monitor under the pointer. Upstream's sizing ratio is preserved,
+so the layout is unchanged on a single monitor.
+
+- Force a monitor with `IBNG_MONITOR="2560x1440+1440+892" ./run.sh`.
+- `xrandr --listmonitors` shows the available values; without `xrandr` the
+  rewrite is skipped and behaviour is upstream's.
 
 ## Linux/Tk 9 caveat (the reason `run.sh` exists)
 
