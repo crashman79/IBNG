@@ -33,6 +33,7 @@ fi
 touch "$VENV/.deps-stamp"
 
 tk_version=$("$VENV/bin/python" -c 'import tkinter; print(tkinter.TkVersion)' 2>/dev/null || echo unknown)
+just_probed=0
 
 # tkdnd status is cached per Tk version; the probe must run in its own process
 # because a bad tkdnd aborts instead of raising.
@@ -49,13 +50,16 @@ else
         status=ok
     else
         status=broken
+        just_probed=1
     fi
     echo "$tk_version $status" > "$CACHE"
 fi
 
 if [ "$status" = broken ]; then
-    echo "Drag-and-drop unavailable (tkdnd does not load on Tk $tk_version);" >&2
-    echo "starting with file-dialog-only input. Set IBNG_FORCE_DND=1 to override." >&2
+    if [ "$just_probed" -eq 1 ]; then
+        echo "Drag-and-drop unavailable (tkdnd does not load on Tk $tk_version);" >&2
+        echo "starting with file-dialog-only input. Set IBNG_FORCE_DND=1 to override." >&2
+    fi
     export PYTHONPATH="$PWD/compat${PYTHONPATH:+:$PYTHONPATH}"
 fi
 
