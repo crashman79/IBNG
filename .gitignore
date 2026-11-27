@@ -1,0 +1,7 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+
+# IBNG runtime state (created on first launch next to IBNG.py)
+Cash/

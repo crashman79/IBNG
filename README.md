@@ -1,5 +1,8 @@
 ---
 
+> **Fork:** `crashman79/IBNG`, tracking `DmitroKDS/IBNG`. Run with
+> `./run.sh`, update with `./update.sh` — see [DEVELOPMENT.md](DEVELOPMENT.md).
+
 # Image by Numbers Generator
 
 This program automates the process of creating a "paint by numbers" style image using a regular image. It analyzes the colors in an image, simplifies them, and generates a color palette along with a corresponding outline that can be used to create a numbered painting.
