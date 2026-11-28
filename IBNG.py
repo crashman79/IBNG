@@ -51,6 +51,15 @@ print(ApplicationPath)
 
 
 
+def GetImageCreationTime(ImageFolderName):
+    """Sort key for result folders.
+
+    st_birthtime only exists on macOS/BSD/Windows; Linux stat() has no birth
+    time, so fall back to st_ctime (which is what os.stat exposes there).
+    """
+    ImageFolderStat = os.stat(ApplicationPath+'/Cash/ResultsFiles/'+ImageFolderName)
+    return getattr(ImageFolderStat, 'st_birthtime', ImageFolderStat.st_ctime)
+
 def IBNGExcepthook():
     showwarning("Unhandled Exception", f"Sorry something went wrong: {sys.exc_info()}")
     
@@ -647,7 +656,7 @@ def UploadResources():
     PillowButtonContourImageConfigureContourImage = []
     TkButtonContourImageConfigureContourImage = []
     CreatedImages=[ResultImage for ResultImage in os.listdir(ApplicationPath+'/Cash/ResultsFiles') if os.path.isdir(os.path.join(ApplicationPath+'/Cash/ResultsFiles', ResultImage))]
-    CreatedImages = sorted(CreatedImages, key=lambda File: os.stat(ApplicationPath+'/Cash/ResultsFiles/'+File).st_birthtime, reverse=True)
+    CreatedImages = sorted(CreatedImages, key=GetImageCreationTime, reverse=True)
     for CreatedImageNumber, CreatedImage in enumerate(CreatedImages):
         if len(os.listdir(ApplicationPath+'/Cash/ResultsFiles/'+CreatedImage))<5:
             if os.path.exists(ApplicationPath+'/Cash/ResultsFiles/'+CreatedImage):
@@ -2573,7 +2582,7 @@ def CreateStockImageColor():
 
 #CreateImageByNumber
 def CreateImageByNumber():
-    global ImageByNumberGeneratedLayer, ImageByNumberCreated, ContourImage, PartPixels, SelectedToChangeImage, PillowButtonContourImages, TkButtonContourImages, PillowButtonContourImageSettingsClamped, TkButtonContourImageSettingsClamped, PillowButtonContourImageConfigureContourImage, TkButtonContourImageConfigureContourImage
+    global ImageByNumberCreated, ContourImage, PillowButtonContourImages, TkButtonContourImages, PillowButtonContourImageSettingsClamped, TkButtonContourImageSettingsClamped, PillowButtonContourImageConfigureContourImage, TkButtonContourImageConfigureContourImage
     try:
         Times.start()
 
@@ -2581,249 +2590,100 @@ def CreateImageByNumber():
         ImageByNumber=ImageDraw.Draw(ContourImage)
         SelectedImageWidth, SelectedImageHeight=PillowImages['SelectedImage'].size
         AllowWidth, AllowHeight = int(SelectedImageWidth*0.2)+int(SelectedImageWidth*0.02), int(SelectedImageHeight*0.2)+int(SelectedImageHeight*0.02)
-        SomeAllowWidth, SomeAllowHeight = int(SelectedImageWidth*0.2), int(SelectedImageHeight*0.2)
+        SomeAllowWidth, SomeAllowHeight = max(int(SelectedImageWidth*0.2), 1), max(int(SelectedImageHeight*0.2), 1)
 
-        #SplitByElement:
-        def SplitByElement(SelectedToChangeImage, XPixel, YPixel):
-            global PartPixels
-            
-            PixelsSelectedToChangeImage = SelectedToChangeImage.load()
-            OriginalColor = PixelsSelectedToChangeImage[XPixel, YPixel]
+        # One RGBA snapshot; every per-colour mask below is a cheap numpy view.
+        SourcePixels = np.array(PillowImages['SelectedImage'].convert("RGBA"))
+        FontContourImage = ImageFont.truetype(GetDataFilePath("arialbd.ttf"), 10)
 
-            if OriginalColor == (0, 0, 0, 255):
-                return
+        def LongestRun(Line):
+            """(start, end) of the longest run of True in a 1-D mask."""
+            if not Line.any():
+                return None
+            Edges = np.flatnonzero(np.diff(np.concatenate(([0], Line.view(np.int8), [0]))))
+            Starts, Ends = Edges[0::2], Edges[1::2]
+            Longest = int(np.argmax(Ends - Starts))
+            return int(Starts[Longest]), int(Ends[Longest])
 
-            Queue = deque([(XPixel, YPixel)])
-            Visited = set([(XPixel, YPixel)])
+        def NearestFilled(Filled, Index):
+            """Closest index whose run is non-empty, scanning outwards."""
+            if Filled[Index]:
+                return Index
+            for Offset in range(1, len(Filled)):
+                for Candidate in (Index-Offset, Index+Offset):
+                    if 0 <= Candidate < len(Filled) and Filled[Candidate]:
+                        return Candidate
+            return None
 
-            while Queue:
-                XPixel, YPixel = Queue.popleft()
-
-                if (
-                    XPixel < 0
-                    or XPixel >= SelectedImageWidth
-                    or YPixel < 0
-                    or YPixel >= SelectedImageHeight
-                    or PixelsSelectedToChangeImage[XPixel, YPixel] != OriginalColor
-                ):
-                    continue
-
-                PixelsSelectedToChangeImage[XPixel, YPixel] = (0, 0, 0, 255)
-                PartPixels.append((XPixel, YPixel))
-                Queue.extend((XPixel + dx, YPixel + dy) for dx, dy in [(1, 0), (-1, 0), (0, 1), (0, -1)])
-                Visited.add((XPixel, YPixel))
-
-
-                     
-        #Set Numbers
         NumberColor=1
         for ColorInRGB in ColorsInRGB:
-            start=time.time()
             NumberColor=int(EndColorsDeleteDublicates.index(EndColors[ColorsInRGB.index(ColorInRGB)])+1)
-            FontContourImage = ImageFont.truetype(GetDataFilePath("arialbd.ttf"), 10)
+            # Printed label metrics, unchanged from the original implementation.
             NumberWidth=len(str(NumberColor))*3
             NumberHeight=6
 
-            SelectedToChangeImage = PillowImages['SelectedImage'].copy()
-            NumpySelectedToChangeImage = np.array(SelectedToChangeImage)
+            ColorMask = np.all(SourcePixels[:, :, :3] == np.array(ColorInRGB[:3]), axis=-1) & (SourcePixels[:, :, 3] == 255)
+            # 4-connectivity matches the original 4-neighbour flood fill, and
+            # connectedComponentsWithStats does in C what the old Python BFS did
+            # per pixel.
+            ComponentCount, ComponentLabels, ComponentStats, _ = cv2.connectedComponentsWithStats(ColorMask.astype(np.uint8), connectivity=4)
+            ComponentAreas = ComponentStats[:, cv2.CC_STAT_AREA]
+            Labeled = np.zeros(ComponentCount, dtype=bool)
+            Labeled[1:] = ComponentAreas[1:] > 25
 
-            NumpySelectedToChangeImage[np.any(NumpySelectedToChangeImage != ColorInRGB, axis=-1)] = [255, 255, 255, 0]
+            for ComponentIndex in range(1, ComponentCount):
+                if not Labeled[ComponentIndex]:
+                    continue
+                Left = int(ComponentStats[ComponentIndex, cv2.CC_STAT_LEFT])
+                Top = int(ComponentStats[ComponentIndex, cv2.CC_STAT_TOP])
+                Width = int(ComponentStats[ComponentIndex, cv2.CC_STAT_WIDTH])
+                Height = int(ComponentStats[ComponentIndex, cv2.CC_STAT_HEIGHT])
+                ComponentMask = ComponentLabels[Top:Top+Height, Left:Left+Width] == ComponentIndex
 
-            SelectedToChangeImage = Image.fromarray(NumpySelectedToChangeImage).copy()
-            PixelsSelectedToChangeImage = SelectedToChangeImage.load()
-
-            SelectedByPartColor = Image.new('RGBA', SelectedToChangeImage.size, color = (255, 255, 255,0))
-            PixelsSelectedByPartColor = SelectedByPartColor.load()
-
-            
-            while True:
-                StartPixel=np.argwhere(np.any(NumpySelectedToChangeImage == np.array(ColorInRGB), axis=-1))
-                SelectedToChangeImage.show()
-
-                if len(StartPixel)==0:
-                    break
+                # A label every ~20% of a long region: the same "one number per
+                # SomeAllowWidth/Height" rule the original loop applied.
+                if Width >= Height:
+                    FilledColumns = ComponentMask.any(axis=0)
+                    Steps = max(1, int(Width / SomeAllowWidth)) if Width > AllowWidth else 1
+                    for Step in range(Steps):
+                        LocalX = int((Step+0.5) * Width / Steps) if Steps > 1 else Width // 2
+                        LocalX = NearestFilled(FilledColumns, min(LocalX, Width-1))
+                        if LocalX is None:
+                            continue
+                        Run = LongestRun(ComponentMask[:, LocalX])
+                        if Run is None:
+                            continue
+                        LocalY = (Run[0] + Run[1]) // 2
+                        ImageByNumber.text((Left+LocalX-NumberWidth, Top+LocalY-NumberHeight), str(NumberColor), font=FontContourImage, fill=(0, 0, 0, 255))
                 else:
-                    StartPixel=tuple(StartPixel[0])
-                    PartPixels = []
-                    SplitByElement(SelectedToChangeImage, StartPixel[1], StartPixel[0])
-                    if len(PartPixels)>25:
-                        SelectedToChangeImage2 = Image.new('RGBA', SelectedToChangeImage.size, color = (255, 255, 255,0))
-                        PixelsSelectedToChangeImage2 = SelectedToChangeImage2.load()
-                        for PartPixel in PartPixels:
-                            PixelsSelectedByPartColor[PartPixel[0], PartPixel[1]]=ColorInRGB
-                            PixelsSelectedToChangeImage2[PartPixel[0], PartPixel[1]]=ColorInRGB
+                    FilledRows = ComponentMask.any(axis=1)
+                    Steps = max(1, int(Height / SomeAllowHeight)) if Height > AllowHeight else 1
+                    for Step in range(Steps):
+                        LocalY = int((Step+0.5) * Height / Steps) if Steps > 1 else Height // 2
+                        LocalY = NearestFilled(FilledRows, min(LocalY, Height-1))
+                        if LocalY is None:
+                            continue
+                        Run = LongestRun(ComponentMask[LocalY, :])
+                        if Run is None:
+                            continue
+                        LocalX = (Run[0] + Run[1]) // 2
+                        ImageByNumber.text((Left+LocalX-NumberWidth, Top+LocalY-NumberHeight), str(NumberColor), font=FontContourImage, fill=(0, 0, 0, 255))
 
-                        SelectedToChangeImage2.show()
-                
-                        NumpyPixelsSelectedToChangeImage = np.array(SelectedToChangeImage2)
-                        AllX=np.where(NumpyPixelsSelectedToChangeImage[:, :, 3] == 255)[1].tolist()
-                        AllY=np.where(NumpyPixelsSelectedToChangeImage[:, :, 3] == 255)[0].tolist()
-
-
-
-                        def GetCenterY(CenterX):
-                            AllYCenter = np.where(NumpyPixelsSelectedToChangeImage[:, CenterX, 3] == 255)[0].tolist()
-
-                            AllowPlasesY=[]
-
-                            MinY=min(AllYCenter)
-                            MaxY=min(AllYCenter)
-                            FindAllowPlace=True
-                            for BrowseY in range(MinY, SelectedImageHeight):
-                                if FindAllowPlace==True and PixelsSelectedToChangeImage[CenterX, BrowseY][3]==0 or FindAllowPlace==True and PixelsSelectedToChangeImage[CenterX, BrowseY][3]==255 and BrowseY==SelectedImageHeight-1:
-                                    FindAllowPlace=False
-                                    AllowPlasesY.append([MinY, BrowseY-1])
-                                elif FindAllowPlace==False and PixelsSelectedToChangeImage[CenterX, BrowseY][3]==255:
-                                    FindAllowPlace=True
-                                    MinY = BrowseY
-
-
-                                    
-
-                            MinY=max(AllowPlasesY, key=lambda List:List[1]-List[0])[0]
-                            MaxY=max(AllowPlasesY, key=lambda List:List[1]-List[0])[1]
-                                    
-                                
-                            return int((MaxY-MinY)/2+MinY)
-
-
-
-
-                    def GetCenterX(CenterY):
-                        AllXCenter = np.where(NumpyPixelsSelectedToChangeImage[CenterY, :, 3] == 255)[0].tolist()
-
-                        AllowPlasesX=[]
-
-                        MinX=min(AllXCenter)
-                        MaxX=min(AllXCenter)
-                        FindAllowPlace=True
-
-                        for BrowseX in range(MinX, SelectedImageWidth):
-                            if FindAllowPlace==True and PixelsSelectedToChangeImage[BrowseX, CenterY][3]==0 or FindAllowPlace==True and PixelsSelectedToChangeImage[BrowseX, CenterY][3]==255 and BrowseX==SelectedImageWidth-1:
-                                FindAllowPlace=False
-                                AllowPlasesX.append([MinX, BrowseX-1])
-                            elif FindAllowPlace==False and PixelsSelectedToChangeImage[BrowseX, CenterY][3]==255:
-                                FindAllowPlace=True
-                                MinX = BrowseX
-
-
-                        MinX=max(AllowPlasesX, key=lambda List:List[1]-List[0])[0]
-                        MaxX=max(AllowPlasesX, key=lambda List:List[1]-List[0])[1]
-                                
-                            
-                        return int((MaxX-MinX)/2+MinX)
-
-
-
-
-
-                    if max(AllX)-min(AllX)>max(AllY)-min(AllY):
-                        if max(AllX)-min(AllX)<=AllowWidth:
-                            CenterX=int((max(AllX)-min(AllX))/2+min(AllX))
-                            EditCenterX=[]
-                            EditCenterY=[]
-
-                            while True:
-                                CenterY=GetCenterY(CenterX)
-                                CenterX=GetCenterX(CenterY)
-                                
-                                if CenterX in EditCenterX and CenterY in EditCenterY:
-                                    break
-                                else:
-                                    EditCenterX.append(CenterX)
-                                    EditCenterY.append(CenterY)
-                            
-                            ImageByNumber.text((CenterX-NumberWidth, CenterY-NumberHeight), str(NumberColor), font=FontContourImage, fill=(0, 0, 0, 255))
-                        else:
-                            for PrintNumberTime in range(1, math.floor((max(AllX)-min(AllX))/SomeAllowWidth)+1):
-                                CenterX=PrintNumberTime*SomeAllowWidth+min(AllX)
-                                StartCenterX=CenterX
-                                EditCenterY=[]
-                                
-                                while True:
-                                    CenterY=GetCenterY(CenterX)
-
-                                    if CenterY in EditCenterY:
-                                        break
-                                    else:
-                                        EditCenterY.append(CenterY)
-                                
-                                while CenterX<SelectedImageWidth and PixelsSelectedToChangeImage[CenterX, CenterY][3]!=255:
-                                    CenterX+=1
-
-                                if StartCenterX != CenterX:
-                                    CenterX+=50
-                                
-                                ImageByNumber.text((CenterX-NumberWidth, CenterY-NumberHeight), str(NumberColor), font=FontContourImage, fill=(0, 0, 0, 255))
-
-                    else:
-                        if max(AllY)-min(AllY)<=AllowHeight:
-                            
-                            CenterY=int((max(AllY)-min(AllY))/2+min(AllY))
-                            EditCenterX=[]
-                            EditCenterY=[]
-
-                            while True:
-                                CenterX=GetCenterX(CenterY)
-                                CenterY=GetCenterY(CenterX)
-                                
-                                if CenterX in EditCenterX and CenterY in EditCenterY:
-                                    break
-                                else:
-                                    EditCenterX.append(CenterX)
-                                    EditCenterY.append(CenterY)
-                            
-                            ImageByNumber.text((CenterX-NumberWidth, CenterY-NumberHeight), str(NumberColor), font=FontContourImage, fill=(0, 0, 0, 255))
-                            
-                        else:
-                            for PrintNumberTime in range(1, math.floor((max(AllY)-min(AllY))/SomeAllowHeight)+1):
-                                CenterY=PrintNumberTime*SomeAllowHeight+min(AllY)
-                                StartCenterY=CenterY
-                                EditCenterX=[]
-
-                                while True:
-                                    CenterX=GetCenterX(CenterY)
-                                    
-                                    if CenterX in EditCenterX:
-                                        break
-                                    else:
-                                        EditCenterX.append(CenterX)
-                                
-                                while CenterY<SelectedImageHeight and PixelsSelectedToChangeImage[CenterX, CenterY][3]!=255:
-                                    CenterY+=1
-
-                                if StartCenterY != CenterY:
-                                    CenterY+=50
-                                
-                                ImageByNumber.text((CenterX-NumberWidth, CenterY-NumberHeight), str(NumberColor), font=FontContourImage, fill=(0, 0, 0, 255))
-
-                    
-                for PartPixel in PartPixels:
-                    PixelsSelectedToChangeImage[PartPixel[0], PartPixel[1]]=(255, 255, 255, 0)
-
-
-            print(time.time()-start)
-                        
-            SelectedByPartColorNumpy = np.array(SelectedByPartColor)
-            ColorRegion = np.all(SelectedByPartColorNumpy == ColorInRGB, axis=2)
-
-            ColorRegionPadded = np.pad(ColorRegion, ((1, 1), (1, 1)), mode='constant')
-
+            # Outline every labelled region of this colour. The original built a
+            # per-colour Pillow image and point-plotted each contour pixel from
+            # Python; here the same edge test runs on the label array and the
+            # pixels are painted in one numpy assignment.
+            KeepMask = Labeled[ComponentLabels]
+            ColorRegionPadded = np.pad(KeepMask, ((1, 1), (1, 1)), mode='constant')
             Contours = (ColorRegionPadded[:-2, 1:-1] != ColorRegionPadded[2:, 1:-1]) | (ColorRegionPadded[1:-1, :-2] != ColorRegionPadded[1:-1, 2:])
+            ContoursY, ContoursX = np.where(Contours)
 
-            ContoursY, ContoursX = np.where(Contours==True)
-
-            Contours = list(zip(ContoursX, ContoursY))
-            
-            for Contour in Contours:
-                ImageByNumber.point(Contour, fill=(0, 0, 0))
-
-            ContourImage.save(ApplicationPath+f'/Cash/ResultsFiles/{FolderName}/ImageByNumber.png')
-            ImageByNumberGeneratedLayer=ColorsInRGB.index(ColorInRGB)+1
-            print(ImageByNumberGeneratedLayer)
+            ContourPixels = np.array(ContourImage)
+            ContourPixels[ContoursY, ContoursX] = (0, 0, 0, 255)
+            ContourImage = Image.fromarray(ContourPixels).copy()
+            ImageByNumber = ImageDraw.Draw(ContourImage)
 
         ContourImage.save(ApplicationPath+f'/Cash/ResultsFiles/{FolderName}/ImageByNumber.png')
-
 
         SelectedImage=PillowImages['SelectedImage'].convert("RGBA")
         SelectedImageSize=SelectedImage.size
@@ -2874,7 +2734,7 @@ def CreateImageByNumber():
         PillowButtonContourImageConfigureContourImage = []
         TkButtonContourImageConfigureContourImage = []
         CreatedImages=[ResultImage for ResultImage in os.listdir(ApplicationPath+'/Cash/ResultsFiles') if os.path.isdir(os.path.join(ApplicationPath+'/Cash/ResultsFiles', ResultImage))]
-        CreatedImages = sorted(CreatedImages, key=lambda File: os.stat(ApplicationPath+'/Cash/ResultsFiles/'+File).st_birthtime, reverse=True)
+        CreatedImages = sorted(CreatedImages, key=GetImageCreationTime, reverse=True)
         for CreatedImageNumber, CreatedImage in enumerate(CreatedImages):
             if len(os.listdir(ApplicationPath+'/Cash/ResultsFiles/'+CreatedImage))<5:
                 if os.path.exists(ApplicationPath+'/Cash/ResultsFiles/'+CreatedImage):
@@ -2914,38 +2774,6 @@ def CreateImageByNumber():
     except Exception as Error:
         traceback.print_exc() 
         IBNGExcepthook()
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def ContourImageNumberButtonsOnClick(Event):
@@ -3096,7 +2924,7 @@ def DeleteButtonContourImageRelease(Event, Widget):
             global PillowButtonContourImageConfigureContourImage
             global TkButtonContourImageConfigureContourImage
             CreatedImages=[ResultImage for ResultImage in os.listdir(ApplicationPath+'/Cash/ResultsFiles') if os.path.isdir(os.path.join(ApplicationPath+'/Cash/ResultsFiles', ResultImage))]
-            CreatedImages = sorted(CreatedImages, key=lambda File: os.stat(ApplicationPath+'/Cash/ResultsFiles/'+File).st_birthtime, reverse=True)
+            CreatedImages = sorted(CreatedImages, key=GetImageCreationTime, reverse=True)
             CreatedImage=CreatedImages[ContourImageNumberButtons.index(Widget)]
             if os.path.exists(ApplicationPath+'/Cash/ResultsFiles/'+CreatedImage):
                 shutil.rmtree(ApplicationPath+'/Cash/ResultsFiles/'+CreatedImage)
@@ -3186,7 +3014,7 @@ def RenameButtonContourImageRelease(Event, Widget):
             RenameEntry.place(relx=0.5, rely=0.5, anchor='center')
             RenameEntry.tag_configure("centred", justify='center')
             CreatedImages=[ResultImage for ResultImage in os.listdir(ApplicationPath+'/Cash/ResultsFiles') if os.path.isdir(os.path.join(ApplicationPath+'/Cash/ResultsFiles', ResultImage))]
-            CreatedImages = sorted(CreatedImages, key=lambda File: os.stat(ApplicationPath+'/Cash/ResultsFiles/'+File).st_birthtime, reverse=True)
+            CreatedImages = sorted(CreatedImages, key=GetImageCreationTime, reverse=True)
             RenameEntry.insert("1.0", CreatedImages[ContourImageNumberButtons.index(Widget)])
             RenameEntry.tag_add("centred", "1.0", "end")
 
@@ -3249,7 +3077,7 @@ def AcceptButtonRelease(Event, Widget):
             import datetime
             RenameText=RenameEntry.get("1.0", "end-1c")
             CreatedImages=[ResultImage for ResultImage in os.listdir(ApplicationPath+'/Cash/ResultsFiles') if os.path.isdir(os.path.join(ApplicationPath+'/Cash/ResultsFiles', ResultImage))]
-            CreatedImages = sorted(CreatedImages, key=lambda File: os.stat(ApplicationPath+'/Cash/ResultsFiles/'+File).st_birthtime, reverse=True)
+            CreatedImages = sorted(CreatedImages, key=GetImageCreationTime, reverse=True)
             CreatedImage=CreatedImages[ContourImageNumberButtons.index(Widget)]
 
             if RenameText.replace(' ', '')=='':
@@ -3278,7 +3106,7 @@ def AcceptButtonRelease(Event, Widget):
                         CreatedImageText=CreatedImageText[:-1]
                     CreatedImageText+='...'
                 CreatedImages=[ResultImage for ResultImage in os.listdir(ApplicationPath+'/Cash/ResultsFiles') if os.path.isdir(os.path.join(ApplicationPath+'/Cash/ResultsFiles', ResultImage))]
-                CreatedImages = sorted(CreatedImages, key=lambda File: os.stat(ApplicationPath+'/Cash/ResultsFiles/'+File).st_birthtime, reverse=True)
+                CreatedImages = sorted(CreatedImages, key=GetImageCreationTime, reverse=True)
                 PillowButtonContourImages[ContourButtonIndex]=Image.open(ApplicationPath+'/Cash/ResultsFiles/'+RenameText+'/ButtonContourImage.png')
                 PillowButtonContourImagesDraw=ImageDraw.Draw(PillowButtonContourImages[ContourButtonIndex])
                 PillowButtonContourImagesDraw.text((9, 176), CreatedImageText, font=ImageFont.truetype(GetDataFilePath("arialbd.ttf"), 12), fill=(255, 176, 0, 255))
@@ -3419,7 +3247,7 @@ def OpenShowTextFileButton(ContourButtonIndex):
 
     
     CreatedImages=[ResultImage for ResultImage in os.listdir(ApplicationPath+'/Cash/ResultsFiles') if os.path.isdir(os.path.join(ApplicationPath+'/Cash/ResultsFiles', ResultImage))]
-    CreatedImages = sorted(CreatedImages, key=lambda File: os.stat(ApplicationPath+'/Cash/ResultsFiles/'+File).st_birthtime, reverse=True)
+    CreatedImages = sorted(CreatedImages, key=GetImageCreationTime, reverse=True)
     CreatedImage=CreatedImages[ContourButtonIndex]
     
     StatisticText=open(ApplicationPath+'/Cash/ResultsFiles/'+CreatedImage+'/ImageStatistic.txt', 'r').read()
@@ -3490,7 +3318,7 @@ def OpenShowResultFile(ContourButtonIndex):
 
     
     CreatedImages=[ResultImage for ResultImage in os.listdir(ApplicationPath+'/Cash/ResultsFiles') if os.path.isdir(os.path.join(ApplicationPath+'/Cash/ResultsFiles', ResultImage))]
-    CreatedImages = sorted(CreatedImages, key=lambda File: os.stat(ApplicationPath+'/Cash/ResultsFiles/'+File).st_birthtime, reverse=True)
+    CreatedImages = sorted(CreatedImages, key=GetImageCreationTime, reverse=True)
     CreatedImage=CreatedImages[ContourButtonIndex]
     CreatedImageSize=ImageFont.truetype(GetDataFilePath("arialbd.ttf"), 12).getbbox(CreatedImage)
     CreatedImageSize=CreatedImageSize[2]-CreatedImageSize[0]
@@ -3720,7 +3548,7 @@ def OpenShowPaletteButton(ContourButtonIndex):
 
     
     CreatedImages=[ResultImage for ResultImage in os.listdir(ApplicationPath+'/Cash/ResultsFiles') if os.path.isdir(os.path.join(ApplicationPath+'/Cash/ResultsFiles', ResultImage))]
-    CreatedImages = sorted(CreatedImages, key=lambda File: os.stat(ApplicationPath+'/Cash/ResultsFiles/'+File).st_birthtime, reverse=True)
+    CreatedImages = sorted(CreatedImages, key=GetImageCreationTime, reverse=True)
     CreatedImage=CreatedImages[ContourButtonIndex]
     
     PaletteImage=Image.open(ApplicationPath+'/Cash/ResultsFiles/'+CreatedImage+'/PalettesForImageByNumber.png').convert("RGBA")
@@ -3855,7 +3683,7 @@ def OpenShowImageByColorFromStockButton(ContourButtonIndex):
 
     
     CreatedImages=[ResultImage for ResultImage in os.listdir(ApplicationPath+'/Cash/ResultsFiles') if os.path.isdir(os.path.join(ApplicationPath+'/Cash/ResultsFiles', ResultImage))]
-    CreatedImages = sorted(CreatedImages, key=lambda File: os.stat(ApplicationPath+'/Cash/ResultsFiles/'+File).st_birthtime, reverse=True)
+    CreatedImages = sorted(CreatedImages, key=GetImageCreationTime, reverse=True)
     CreatedImage=CreatedImages[ContourButtonIndex]
     
     ImageByColorFromStockImage=Image.open(ApplicationPath+'/Cash/ResultsFiles/'+CreatedImage+'/StockImageColor.png').convert("RGBA")
@@ -3986,7 +3814,7 @@ def OpenShowImageByNumberButton(ContourButtonIndex):
 
     
     CreatedImages=[ResultImage for ResultImage in os.listdir(ApplicationPath+'/Cash/ResultsFiles') if os.path.isdir(os.path.join(ApplicationPath+'/Cash/ResultsFiles', ResultImage))]
-    CreatedImages = sorted(CreatedImages, key=lambda File: os.stat(ApplicationPath+'/Cash/ResultsFiles/'+File).st_birthtime, reverse=True)
+    CreatedImages = sorted(CreatedImages, key=GetImageCreationTime, reverse=True)
     CreatedImage=CreatedImages[ContourButtonIndex]
     
     ImageByNumberImage=Image.open(ApplicationPath+'/Cash/ResultsFiles/'+CreatedImage+'/ImageByNumber.png').convert("RGBA")
@@ -4086,185 +3914,6 @@ def DownloadButtonOnLeave(Event):
    IsEnterDownloadButton=False
    
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 #Settings Button Animation
 
 def SettingsButtonOnClick(Event):
@@ -4294,28 +3943,6 @@ def SettingsButtonOnEnter(Event):
 def SettingsButtonOnLeave(Event):
    global IsEnterSettingsButton
    IsEnterSettingsButton=False
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def LanguageSettingsOnClick(Event):
@@ -5624,44 +5251,6 @@ def OpenSettingsWindow():
     
     #open(ApplicationPath+'/Cash/DownloadFileFormat.txt', 'w').write('.png')
     #DownloadFileFormat=str(open(ApplicationPath+'/Cash/DownloadFileFormat.txt', 'r').read())
-
-
-
-
-
-   
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-   
-
-
-
-
-
-
-
-
-   
-    
-
-
-
 
 
 OpenStartWindow()

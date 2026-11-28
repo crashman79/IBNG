@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""Launch IBNG with a window sized for the monitor the pointer is on.
+"""Launch IBNG with a window sized for the monitor under the pointer.
 
 IBNG sizes its window from ``winfo_screenwidth()/winfo_screenheight()``, i.e.
-the whole X screen, and centres it on that. Single-monitor that is fine; under
-XWayland the X screen is the union of every monitor (this desk is 6560x2560),
-so the app asks for 4373x1706 and the splash content - placed near the centre
-of *that* window - lands on a different monitor or off-screen. The result is a
-correctly decorated but apparently empty window.
+the whole X screen, and centres it on that. Single monitor that is fine; under
+XWayland the X screen is the union of every monitor (6560x2560 on this desk),
+so the app asks for 4373x1706 and the splash content lands on another monitor
+or off-screen - a correctly decorated but apparently empty window.
 
-Rather than patch IBNG.py (and fight upstream merges), intercept the
-``wm_geometry`` call and rewrite it to fit the monitor under the pointer,
-keeping upstream's 1/1.5 sizing. IBNG.py stays byte-identical to upstream.
+Rather than patch that call site, intercept ``wm_geometry`` and rewrite it to
+fit the monitor under the pointer, keeping upstream's 1/1.5 sizing. Other Linux
+problems (tkinterdnd2/Tk 9, Python <= 3.12 threading, st_birthtime,
+Image.show() in the region loop) are handled in IBNG.py itself and in run.sh;
+see DEVELOPMENT.md.
 
-Override detection with IBNG_MONITOR="WxH+X+Y".
+Override window placement with IBNG_MONITOR="WxH+X+Y".
 """
 
 import os
@@ -87,6 +88,7 @@ def _fit(root, requested):
 
 def install():
     import tkinter
+
 
     original = tkinter.Wm.wm_geometry
 

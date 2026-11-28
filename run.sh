@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 
 VENV=.venv
-PYTHON_BIN=${PYTHON_BIN:-python3.11}
+PYTHON_BIN=${PYTHON_BIN:-python3.13}
 CACHE="$VENV/.tkdnd-status"
 
 install_deps() {
